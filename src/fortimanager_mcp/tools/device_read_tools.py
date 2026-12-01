@@ -11,6 +11,7 @@ from fortimanager_mcp.server import get_fmg_client, mcp
 from fortimanager_mcp.tools.device_health_summary import unwrap_proxy
 from fortimanager_mcp.tools.device_read_summary import (
     compare_policies,
+    mark_static_route_activity,
     summarize_hit_counters,
     summarize_ipsec_tunnels,
     summarize_routes,
@@ -50,13 +51,16 @@ async def get_device_routes(
 ) -> dict[str, Any]:
     """Get the live IPv4 routing table and configured static routes.
 
+    ``routes`` is the live table only. ``static_routes`` is configuration;
+    each row has ``active`` true/false. Enabled statics missing from the live
+    table are also listed under ``inactive_static_routes``.
+
     Args:
         adom: ADOM name (default: root)
         device: FortiManager device name
 
     Returns:
-        Live routes (type, destination, gateway, interface) and the static
-        routes configured on the firewall.
+        Live routes and configured static routes with active/inactive flags.
     """
     adom = adom or get_default_adom()
     try:
@@ -66,13 +70,29 @@ async def get_device_routes(
         if err:
             return err
         static, static_err = await _proxy_results("/api/v2/cmdb/router/static", adom, device)
+        live_routes = summarize_routes(live)
+        if static_err:
+            static_routes: list = []
+            inactive: list = []
+        else:
+            static_routes, inactive = mark_static_route_activity(
+                summarize_static_routes(static),
+                live_routes,
+            )
         return {
             "status": "success",
             "device": device,
             "adom": adom,
-            "count": len(summarize_routes(live)),
-            "routes": summarize_routes(live),
-            "static_routes": [] if static_err else summarize_static_routes(static),
+            "count": len(live_routes),
+            "routes": live_routes,
+            "routes_note": "Live IPv4 routing table currently installed on the firewall.",
+            "static_routes": static_routes,
+            "inactive_static_routes": inactive,
+            "note": (
+                "static_routes are configuration. active=false (also listed in "
+                "inactive_static_routes) means the route is configured but not "
+                "present in the live table — for example when its tunnel is down."
+            ),
             "static_routes_note": static_err.get("message") if static_err else None,
         }
     except Exception as e:
@@ -86,10 +106,11 @@ async def get_policy_hit_counters(
     adom: str | None = None,
     device: str | None = None,
 ) -> dict[str, Any]:
-    """Get current packet, byte, and session counts for each firewall policy.
+    """Get current hit, packet, byte, and session counts for each firewall policy.
 
-    policyid 0 is the implicit rule when the firewall includes it. Counts are
-    since the firewall last cleared them. This is not a 30-day hit history.
+    Includes the firewall rule name next to each policy ID. policyid 0 is the
+    implicit deny when the firewall includes it. IDs are the firewall's (not
+    FortiManager package IDs). Counts are since the firewall last cleared them.
 
     Args:
         adom: ADOM name (default: root)
@@ -102,13 +123,24 @@ async def get_policy_hit_counters(
         results, err = await _proxy_results("/api/v2/monitor/firewall/policy", adom, device)
         if err:
             return err
-        counters = summarize_hit_counters(results)
+        # Names come from cmdb; monitor counters alone have no rule name.
+        policy_rows, policy_err = await _proxy_results(
+            "/api/v2/cmdb/firewall/policy", adom, device
+        )
+        counters = summarize_hit_counters(
+            results,
+            None if policy_err else policy_rows,
+        )
         return {
             "status": "success",
             "device": device,
             "adom": adom,
             "count": len(counters),
-            "note": "Current counters since they were last cleared. Not a 30-day history.",
+            "note": (
+                "Current counters since they were last cleared. Not a 30-day "
+                "history. policyid values are the firewall's, not FortiManager "
+                "package IDs."
+            ),
             "policies": counters,
         }
     except Exception as e:
@@ -161,7 +193,8 @@ async def compare_package_with_device(
     """Compare a FortiManager policy package with the policy on the firewall.
 
     This reads the live firewall policy. It does not install anything.
-    Package status 0 and action 0 are the same as disable and deny.
+    Rules are paired by name (not policy ID). Package status 0 and action 0
+    are the same as disable and deny.
 
     Args:
         package: Policy package name (default: default)
@@ -183,7 +216,10 @@ async def compare_package_with_device(
             "device": device,
             "adom": adom,
             "package": package,
-            "note": "Live firewall policy compared with the FortiManager package.",
+            "note": (
+                "Live firewall policy compared with the FortiManager package. "
+                "Rules are paired by name, not policy ID."
+            ),
             **compared,
         }
     except Exception as e:

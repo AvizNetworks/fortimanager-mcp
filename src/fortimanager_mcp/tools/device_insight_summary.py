@@ -194,8 +194,68 @@ def _date(epoch: Any) -> str | None:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
-def _finding(severity: str, category: str, title: str, detail: str) -> dict[str, Any]:
-    return {"severity": severity, "category": category, "title": title, "detail": detail}
+_LICENSE_META = {
+    "status",
+    "expires",
+    "entitlement",
+    "type",
+    "version",
+    "last_update",
+    "db_version",
+    "last_update_attempt",
+    "last_update_result",
+}
+
+
+def summarize_device_licenses(licenses: Any) -> dict[str, Any]:
+    """FortiGate FortiGuard and contract rows the model can copy.
+
+    Dates are YYYY-MM-DD. expired_on is set only when status is expired, so a
+    summary does not rewrite the year. Nested contracts (FortiCare support)
+    are flattened. Update versions and other metadata are left out.
+    """
+    services: list[dict[str, Any]] = []
+    if isinstance(licenses, dict):
+        for name, item in licenses.items():
+            services.extend(_license_rows(str(name), item))
+    services.sort(key=lambda row: row["name"])
+    expired = [row["name"] for row in services if row["status"] == "expired"]
+    return {
+        "services": services,
+        "service_count": len(services),
+        "expired_count": len(expired),
+        "expired": expired,
+    }
+
+
+def _license_rows(name: str, item: Any) -> list[dict[str, Any]]:
+    if not isinstance(item, dict):
+        return []
+    rows: list[dict[str, Any]] = []
+    status = item.get("status")
+    if isinstance(status, str) and status:
+        expires = _date(item.get("expires"))
+        row: dict[str, Any] = {"name": name, "status": status, "expires": expires}
+        if status == "expired" and expires:
+            row["expired_on"] = expires
+        rows.append(row)
+    for key, child in item.items():
+        if key in _LICENSE_META or not isinstance(child, dict):
+            continue
+        rows.extend(_license_rows(f"{name}.{key}", child))
+    return rows
+
+
+def _finding(
+    severity: str,
+    category: str,
+    title: str,
+    detail: str,
+    **extra: Any,
+) -> dict[str, Any]:
+    row = {"severity": severity, "category": category, "title": title, "detail": detail}
+    row.update(extra)
+    return row
 
 
 def evaluate_alerts(
@@ -215,13 +275,19 @@ def evaluate_alerts(
     findings: list[dict[str, Any]] = []
 
     record = device_record or {}
-    conn = _CONN_STATUS.get(record.get("conn_status"))
+    conn_raw = record.get("conn_status")
+    conn = _CONN_STATUS.get(conn_raw)
+    if conn is None and isinstance(conn_raw, str):
+        conn = conn_raw.lower()
     if conn == "down":
         findings.append(
             _finding("high", "connectivity", "Firewall is disconnected from FortiManager",
                      "FortiManager reports the management connection as down.")
         )
-    conf = _CONF_STATUS.get(record.get("conf_status"))
+    conf_raw = record.get("conf_status")
+    conf = _CONF_STATUS.get(conf_raw)
+    if conf is None and isinstance(conf_raw, str):
+        conf = conf_raw.lower()
     if conf == "out_of_sync":
         findings.append(
             _finding("medium", "sync", "Firewall configuration is out of sync",
@@ -288,9 +354,20 @@ def evaluate_alerts(
             if isinstance(item, dict) and item.get("status") == "expired":
                 expired.setdefault(_date(item.get("expires")) or "unknown date", []).append(name)
     for when, names in sorted(expired.items()):
+        n = len(names)
+        label = "service" if n == 1 else "services"
+        services = sorted(names)
+        # expired_on is a structured field so the model copies the date
+        # instead of rewriting it in a free-text summary (NCP-4407).
         findings.append(
-            _finding("medium", "license", f"{len(names)} FortiGuard services expired",
-                     f"Expired {when}: {', '.join(sorted(names))}.")
+            _finding(
+                "medium",
+                "license",
+                f"{n} FortiGuard {label} expired",
+                f"Expired {when}: {', '.join(services)}.",
+                expired_on=when if when != "unknown date" else None,
+                services=services,
+            )
         )
 
     if newer_patch:
@@ -301,6 +378,87 @@ def evaluate_alerts(
 
     findings.sort(key=lambda item: (_SEVERITY_ORDER.get(item["severity"], 9), item["category"], item["title"]))
     return findings
+
+
+def interface_link_counts(monitor_interfaces: Any) -> dict[str, int]:
+    """How many interfaces are up or down. Not the interface list."""
+    if isinstance(monitor_interfaces, dict):
+        items = list(monitor_interfaces.values())
+    elif isinstance(monitor_interfaces, list):
+        items = monitor_interfaces
+    else:
+        items = []
+    up = down = 0
+    for iface in items:
+        if not isinstance(iface, dict):
+            continue
+        if iface.get("link"):
+            up += 1
+        else:
+            down += 1
+    return {"up": up, "down": down, "total": up + down}
+
+
+def summarize_device_ha(ha: Any) -> dict[str, Any] | None:
+    """FortiGate HA mode when the firewall already returned it as text.
+
+    A numeric mode is omitted. Guessing active-passive from an integer
+    would invent the cluster state.
+    """
+    item = ha[0] if isinstance(ha, list) and ha else ha
+    if isinstance(item, dict) and isinstance(item.get("results"), dict):
+        item = item["results"]
+    if not isinstance(item, dict):
+        return None
+    summary: dict[str, Any] = {}
+    mode = item.get("mode")
+    group = item.get("group_name") or item.get("group-name")
+    priority = item.get("priority")
+    if isinstance(mode, str) and mode.strip():
+        summary["mode"] = mode.strip()
+    if isinstance(group, str) and group.strip():
+        summary["group_name"] = group.strip()
+    if isinstance(priority, int):
+        summary["priority"] = priority
+    return summary or None
+
+
+_OVERVIEW_IDENTITY = (
+    "name",
+    "ip",
+    "sn",
+    "platform_str",
+    "firmware_version",
+    "conn_status",
+    "conf_status",
+    "db_status",
+    "dev_status",
+)
+
+
+def build_device_overview(
+    record: dict[str, Any] | None,
+    performance: dict[str, Any] | None,
+    link_counts: dict[str, int] | None,
+    ha: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The fields a device-details answer uses, and nothing else.
+
+    Latitude, mgmt_uuid, and the rest of the FortiManager device record
+    stay out so they are not resent on later rounds (NCP-4395).
+    """
+    source = record if isinstance(record, dict) else {}
+    identity = {
+        key: source[key]
+        for key in _OVERVIEW_IDENTITY
+        if source.get(key) not in (None, "")
+    }
+    return {
+        "identity": identity,
+        "performance": performance,
+        "interfaces": link_counts,
+        "ha": ha,
+    }
 
 
 def alert_counts(findings: list[dict[str, Any]]) -> dict[str, int]:

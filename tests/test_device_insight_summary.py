@@ -6,6 +6,10 @@ from fortimanager_mcp.tools.device_insight_summary import (
     interface_index_map,
     latest_patch,
     static_gateways,
+    build_device_overview,
+    interface_link_counts,
+    summarize_device_ha,
+    summarize_device_licenses,
     summarize_neighbors,
     topology_mermaid,
 )
@@ -117,8 +121,88 @@ def test_alerts_flag_lab_conditions_and_sort_by_severity():
     assert not any("IPS detections" in title for title in titles)
     license_alert = next(item for item in findings if item["category"] == "license")
     assert "2023-04-24" in license_alert["detail"]
+    assert license_alert["expired_on"] == "2023-04-24"
+    assert license_alert["services"] == ["antivirus", "ips"]
     assert "sms" not in license_alert["detail"]
+    assert "2 FortiGuard services expired" in license_alert["title"]
     assert alert_counts(findings)["high"] == 2
+
+
+def test_single_expired_license_uses_singular():
+    findings = evaluate_alerts(
+        licenses={"antivirus": {"status": "expired", "expires": 1682294400}},
+    )
+    license_alert = next(item for item in findings if item["category"] == "license")
+    assert license_alert["title"] == "1 FortiGuard service expired"
+    assert license_alert["expired_on"] == "2023-04-24"
+    assert license_alert["services"] == ["antivirus"]
+
+
+def test_alerts_accept_decoded_status_strings():
+    """NCP-4401: device records may arrive with words instead of ints."""
+    findings = evaluate_alerts(
+        device_record={"conn_status": "down", "conf_status": "out_of_sync"},
+    )
+    titles = [item["title"] for item in findings]
+    assert "Firewall is disconnected from FortiManager" in titles
+    assert "Firewall configuration is out of sync" in titles
+
+
+def test_device_license_rows_copy_dates_and_flatten_contracts():
+    summary = summarize_device_licenses(
+        {
+            "antivirus": {"status": "expired", "expires": 1682294400, "version": "92.00000"},
+            "ips": {"status": "licensed", "expires": 1893456000},
+            "sms": {"status": "no_license"},
+            "forticare": {
+                "status": "registered",
+                "support": {
+                    "hardware": {"status": "expired", "expires": 1682294400},
+                },
+            },
+            "serial": "FGT123",
+        }
+    )
+    by_name = {row["name"]: row for row in summary["services"]}
+    assert by_name["antivirus"]["expired_on"] == "2023-04-24"
+    assert by_name["antivirus"]["expires"] == "2023-04-24"
+    assert "version" not in by_name["antivirus"]
+    assert by_name["ips"]["status"] == "licensed"
+    assert "expired_on" not in by_name["ips"]
+    assert by_name["forticare.support.hardware"]["expired_on"] == "2023-04-24"
+    assert "serial" not in by_name
+    assert summary["expired"] == ["antivirus", "forticare.support.hardware"]
+    assert summary["expired_count"] == 2
+
+
+def test_device_overview_keeps_only_the_answer_fields():
+    overview = build_device_overview(
+        {
+            "name": "fgt-lab-29",
+            "ip": "10.20.11.29",
+            "sn": "FGVM123",
+            "platform_str": "FortiGate-VM64",
+            "firmware_version": "7.0.12 build 0523",
+            "conn_status": "up",
+            "conf_status": "in_sync",
+            "latitude": "37.3",
+            "longitude": "-121.9",
+            "mgmt_uuid": "abc",
+        },
+        {"cpu": {"utilization_percent": 3.0}, "sessions": {"current": 31}},
+        interface_link_counts(
+            {"wan1": {"name": "wan1", "link": True}, "dmz": {"name": "dmz", "link": False}}
+        ),
+        summarize_device_ha({"mode": "a-p", "group-name": "lab", "priority": 128, "password": "secret"}),
+    )
+    assert overview["identity"]["firmware_version"] == "7.0.12 build 0523"
+    assert overview["identity"]["conn_status"] == "up"
+    assert "latitude" not in overview["identity"]
+    assert "mgmt_uuid" not in overview["identity"]
+    assert overview["interfaces"] == {"up": 1, "down": 1, "total": 2}
+    assert overview["ha"] == {"mode": "a-p", "group_name": "lab", "priority": 128}
+    assert "password" not in overview["ha"]
+    assert summarize_device_ha({"mode": 2}) is None
 
 
 def test_healthy_device_has_no_alerts():
