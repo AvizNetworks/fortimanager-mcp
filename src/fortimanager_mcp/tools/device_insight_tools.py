@@ -5,7 +5,9 @@ configuration. Alerts are findings computed from live data; FortiManager
 has no alert list unless its FortiAnalyzer features are enabled.
 """
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 from fortimanager_mcp.server import get_fmg_client, mcp
@@ -287,6 +289,34 @@ async def get_device_license(
         return {"status": "error", "message": msg, "error_code": code}
 
 
+# One hung FortiGate log or FortiGuard catalog read used to keep the chat on
+# "Working on your request" until the user pressed Stop (NCP-4501). Each check
+# is capped, and the first one that does not answer ends the rest.
+_ALERT_CALL_TIMEOUT_S = 15.0
+_ALERT_BUDGET_S = 45.0
+
+
+class _AlertBudget:
+    """Stop get_device_alerts once a check misses its deadline."""
+
+    def __init__(self, budget_s: float, call_s: float) -> None:
+        self.deadline = time.monotonic() + budget_s
+        self.call_s = call_s
+        self.stopped = False
+
+    async def run(self, awaitable):
+        if self.stopped or time.monotonic() >= self.deadline:
+            self.stopped = True
+            awaitable.close()
+            return None
+        remaining = self.deadline - time.monotonic()
+        try:
+            return await asyncio.wait_for(awaitable, timeout=min(self.call_s, remaining))
+        except TimeoutError:
+            self.stopped = True
+            return None
+
+
 @mcp.tool()
 async def get_device_alerts(
     adom: str | None = None,
@@ -316,45 +346,75 @@ async def get_device_alerts(
     try:
         adom = validate_adom(adom)
         device = validate_device_name(device or "")
-        unavailable = []
+        unavailable: list[str] = []
+        budget = _AlertBudget(_ALERT_BUDGET_S, _ALERT_CALL_TIMEOUT_S)
 
-        record = await _device_record(adom, device)
+        record = await budget.run(_device_record(adom, device))
         if not record:
+            if budget.stopped:
+                return {
+                    "status": "error",
+                    "message": f"Timed out reading {device} from FortiManager",
+                    "error_code": "timeout",
+                }
             return {"status": "error", "message": f"Device {device} not found in ADOM {adom}"}
 
-        performance, perf_err = await _proxy_results(
-            "/api/v2/monitor/system/performance/status", adom, device
-        )
         perf = None
-        if perf_err:
+        outcome = await budget.run(
+            _proxy_results("/api/v2/monitor/system/performance/status", adom, device)
+        )
+        if outcome is None or outcome[1]:
             unavailable.append("CPU and memory")
         else:
-            perf = summarize_performance(performance, None, None)
+            perf = summarize_performance(outcome[0], None, None)
 
-        interfaces, if_err = await _proxy_results(INTERFACE_MONITOR_RESOURCE, adom, device)
-        if if_err:
+        interfaces = None
+        if_err = True
+        outcome = await budget.run(_proxy_results(INTERFACE_MONITOR_RESOURCE, adom, device))
+        if outcome is None or outcome[1]:
             unavailable.append("interfaces")
-        ipsec, ipsec_err = await _proxy_results("/api/v2/monitor/vpn/ipsec", adom, device)
-        if ipsec_err:
-            unavailable.append("IPsec tunnels")
-        events, event_err = await _proxy_results(
-            "/api/v2/log/disk/event/system?rows=200", adom, device
-        )
-        if event_err:
-            unavailable.append("system log")
+        else:
+            interfaces, if_err = outcome
 
-        threat_counts = {}
-        for kind, resource in (("IPS", "/api/v2/log/disk/ips?rows=50"),
-                               ("antivirus", "/api/v2/log/disk/virus?rows=50")):
-            rows, threat_err = await _proxy_results(resource, adom, device)
-            if threat_err:
+        ipsec = None
+        ipsec_err = True
+        outcome = await budget.run(_proxy_results("/api/v2/monitor/vpn/ipsec", adom, device))
+        if outcome is None or outcome[1]:
+            unavailable.append("IPsec tunnels")
+        else:
+            ipsec, ipsec_err = outcome
+
+        events = None
+        event_err = True
+        outcome = await budget.run(
+            _proxy_results("/api/v2/log/disk/event/system?rows=200", adom, device)
+        )
+        if outcome is None or outcome[1]:
+            unavailable.append("system log")
+        else:
+            events, event_err = outcome
+
+        threat_counts: dict[str, int] = {}
+        for kind, resource in (
+            ("IPS", "/api/v2/log/disk/ips?rows=50"),
+            ("antivirus", "/api/v2/log/disk/virus?rows=50"),
+        ):
+            outcome = await budget.run(_proxy_results(resource, adom, device))
+            if outcome is None or outcome[1]:
                 unavailable.append(f"{kind} log")
             else:
+                rows = outcome[0]
                 threat_counts[kind] = len(rows) if isinstance(rows, list) else 0
 
-        licenses, lic_err = await _proxy_results("/api/v2/monitor/license/status", adom, device)
-        if lic_err:
+        licenses = None
+        lic_err = True
+        outcome = await budget.run(
+            _proxy_results("/api/v2/monitor/license/status", adom, device)
+        )
+        if outcome is None or outcome[1]:
             unavailable.append("licenses")
+        else:
+            licenses, lic_err = outcome
 
         installed = format_firmware_version(record)
         newer = None
@@ -367,10 +427,15 @@ async def get_device_alerts(
         if all(isinstance(v, int) for v in (raw_os, raw_mr, raw_patch)):
             version = (raw_os, raw_mr, raw_patch)
             try:
-                catalog = await _get_client().list_available_firmware(
-                    platform=record.get("platform_str"), product="FGT"
+                catalog = await budget.run(
+                    _get_client().list_available_firmware(
+                        platform=record.get("platform_str"), product="FGT"
+                    )
                 )
-                newer = latest_patch(version, catalog)
+                if catalog is None:
+                    unavailable.append("firmware catalog")
+                else:
+                    newer = latest_patch(version, catalog)
             except Exception:
                 unavailable.append("firmware catalog")
 
@@ -387,6 +452,12 @@ async def get_device_alerts(
             cpu_threshold=cpu_threshold,
             memory_threshold=memory_threshold,
         )
+        note = (
+            "Computed from live firewall data. FortiManager has no alert list "
+            "unless its FortiAnalyzer features are enabled."
+        )
+        if budget.stopped:
+            note += " Some checks were skipped because FortiManager did not answer in time."
         return {
             "status": "success",
             "device": device,
@@ -394,10 +465,7 @@ async def get_device_alerts(
             "counts": alert_counts(findings),
             "alerts": findings,
             "unavailable": unavailable,
-            "note": (
-                "Computed from live firewall data. FortiManager has no alert list "
-                "unless its FortiAnalyzer features are enabled."
-            ),
+            "note": note,
         }
     except Exception as e:
         logger.error("Failed to get alerts for %s: %s", device, e)
