@@ -291,29 +291,32 @@ async def get_device_license(
 
 # One hung FortiGate log or FortiGuard catalog read used to keep the chat on
 # "Working on your request" until the user pressed Stop (NCP-4501). Each check
-# is capped, and the first one that does not answer ends the rest.
+# is capped, and so is the whole call: a check that does not answer is listed
+# as unavailable and the next one still runs while the budget lasts. ncp-api
+# allows FortiManager calls 60s, so the budget stays below that.
 _ALERT_CALL_TIMEOUT_S = 15.0
 _ALERT_BUDGET_S = 45.0
 
 
 class _AlertBudget:
-    """Stop get_device_alerts once a check misses its deadline."""
+    """Cap each get_device_alerts check and the call as a whole; None means the check did not answer."""
 
     def __init__(self, budget_s: float, call_s: float) -> None:
         self.deadline = time.monotonic() + budget_s
         self.call_s = call_s
-        self.stopped = False
+        self.timed_out = False
 
     async def run(self, awaitable):
-        if self.stopped or time.monotonic() >= self.deadline:
-            self.stopped = True
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.timed_out = True
             awaitable.close()
             return None
-        remaining = self.deadline - time.monotonic()
         try:
             return await asyncio.wait_for(awaitable, timeout=min(self.call_s, remaining))
         except TimeoutError:
-            self.stopped = True
+            # Only this check is lost; the rest still run while the budget lasts.
+            self.timed_out = True
             return None
 
 
@@ -351,7 +354,7 @@ async def get_device_alerts(
 
         record = await budget.run(_device_record(adom, device))
         if not record:
-            if budget.stopped:
+            if budget.timed_out:
                 return {
                     "status": "error",
                     "message": f"Timed out reading {device} from FortiManager",
@@ -456,8 +459,11 @@ async def get_device_alerts(
             "Computed from live firewall data. FortiManager has no alert list "
             "unless its FortiAnalyzer features are enabled."
         )
-        if budget.stopped:
-            note += " Some checks were skipped because FortiManager did not answer in time."
+        if budget.timed_out:
+            note += (
+                " Some checks were listed as unavailable because FortiManager "
+                "did not answer in time."
+            )
         return {
             "status": "success",
             "device": device,

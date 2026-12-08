@@ -10,7 +10,7 @@ from fortimanager_mcp.tools.device_insight_tools import _AlertBudget
 
 
 @pytest.mark.asyncio
-async def test_budget_skips_later_checks_after_one_timeout() -> None:
+async def test_one_timeout_does_not_skip_the_later_checks() -> None:
     budget = _AlertBudget(budget_s=1.0, call_s=0.05)
 
     async def slow():
@@ -21,7 +21,21 @@ async def test_budget_skips_later_checks_after_one_timeout() -> None:
         return "later"
 
     assert await budget.run(slow()) is None
-    assert budget.stopped is True
+    assert budget.timed_out is True
+    assert await budget.run(later()) == "later"
+
+
+@pytest.mark.asyncio
+async def test_a_spent_budget_skips_the_remaining_checks() -> None:
+    budget = _AlertBudget(budget_s=0.05, call_s=1.0)
+
+    async def slow():
+        await asyncio.sleep(1)
+
+    async def later():
+        return "later"
+
+    assert await budget.run(slow()) is None
     assert await budget.run(later()) is None
 
 
@@ -61,6 +75,8 @@ async def test_get_device_alerts_returns_when_a_proxy_does_not_answer() -> None:
     assert result["status"] == "success"
     assert result["device"] == "fgt-lab-29"
     assert "CPU and memory" in result["unavailable"]
-    assert "firmware catalog" in result["unavailable"]
-    assert client.list_available_firmware.await_count == 0
+    assert "licenses" in result["unavailable"]
+    # The catalog answers, so a hung log read before it does not cost the firmware check.
+    assert "firmware catalog" not in result["unavailable"]
+    assert client.list_available_firmware.await_count == 1
     assert "did not answer in time" in result["note"]
