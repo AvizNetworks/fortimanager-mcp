@@ -44,10 +44,12 @@ COPY src/ ./src/
 COPY scripts/ ./scripts/
 RUN chmod +x ./scripts/start-localmcp.sh ./scripts/healthcheck.py
 
-# Create non-root user
+# Create non-root user; then drop perl-base (unfixed Debian CRITICAL CVEs, nothing here runs Perl)
 RUN useradd --create-home --shell /bin/bash fmgmcp && \
     mkdir -p /app/logs && \
-    chown -R fmgmcp:fmgmcp /app
+    chown -R fmgmcp:fmgmcp /app && \
+    apt-get purge -y --allow-remove-essential perl-base && \
+    rm -rf /var/lib/apt/lists/*
 
 # Switch to non-root user
 USER fmgmcp
